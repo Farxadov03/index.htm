@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Qo'l bilan 3D</title>
+<style>
+  :root{--bg:#05070a;--fg:#e8f1f2;--dim:#7d8b90;--accent:#3ff0e0}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
+  #stage{position:fixed;inset:0}
+  video,#gl,#skel{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+  video{transform:scaleX(-1);filter:brightness(.55) contrast(1.05)}
+  #skel{pointer-events:none}
+  #hud{position:fixed;left:0;right:0;bottom:0;padding:16px max(16px,env(safe-area-inset-left,0px)) max(16px,env(safe-area-inset-bottom,0px));display:flex;gap:8px;flex-wrap:wrap;justify-content:center;pointer-events:none}
+  .chip{padding:8px 12px;border:1px solid #ffffff2a;border-radius:999px;background:#0008;backdrop-filter:blur(6px);font-size:13px;color:var(--dim);transition:.2s}
+  .chip b{color:var(--fg);margin-right:6px}
+  .chip.on{border-color:var(--c);color:var(--fg);box-shadow:0 0 18px -4px var(--c)}
+  #start{position:fixed;inset:0;display:grid;place-content:center;gap:16px;text-align:center;padding:24px;background:var(--bg);z-index:5}
+  #start h1{margin:0;font-size:clamp(28px,6vw,52px);letter-spacing:-.02em}
+  #start p{margin:0 auto;max-width:46ch;color:var(--dim);line-height:1.5}
+  button{font:inherit;font-weight:600;padding:14px 28px;border-radius:12px;border:0;background:var(--accent);color:#031;cursor:pointer;justify-self:center}
+  #msg{color:#ff9a8a;min-height:1.2em}
+</style>
+</head>
+<body>
+<div id="stage" hidden>
+  <video id="cam" playsinline muted></video>
+  <canvas id="gl"></canvas>
+  <canvas id="skel"></canvas>
+  <div id="hud"></div>
+</div>
+<div id="start">
+  <h1>Qo'l bilan 3D</h1>
+  <p>Kamerani yoqing. Bir qo'lingizda barmoqlar sonini ko'rsating (1 chiziq, 2 to'rtburchak, 3 piramida, 4 kub, 5 o'n ikki yoqli). Ikkinchi qo'l shaklni siljitadi, aylantiradi va kattalashtiradi. Bitta qo'l bo'lsa, u ikkala vazifani bajaradi.</p>
+  <button id="go">Kamerani yoqish</button>
+  <div id="msg"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script>
+const SHAPES = [
+  null,
+  {name:'Chiziq',      color:0x3ff0e0, geo:()=>new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-1,0,0),new THREE.Vector3(1,0,0)]), line:true},
+  {name:'To\'rtburchak',color:0x6cff8a, geo:()=>new THREE.PlaneGeometry(1.8,1.1)},
+  {name:'Piramida',    color:0xffe14a, geo:()=>new THREE.TetrahedronGeometry(1.1)},
+  {name:'Kub',         color:0xff9a2e, geo:()=>new THREE.BoxGeometry(1.4,1.4,1.4)},
+  {name:'Dodekaedr',   color:0xff4fd8, geo:()=>new THREE.DodecahedronGeometry(1.1)},
+];
+
+// HUD
+const hud = document.getElementById('hud');
+SHAPES.forEach((s,i)=>{ if(!s) return;
+  const d=document.createElement('div'); d.className='chip'; d.id='chip'+i;
+  d.style.setProperty('--c','#'+s.color.toString(16).padStart(6,'0'));
+  d.innerHTML='<b>'+i+'</b>'+s.name; hud.appendChild(d);
+});
+
+// Three.js
+const glc = document.getElementById('gl');
+const renderer = new THREE.WebGLRenderer({canvas:glc, alpha:true, antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+const scene = new THREE.Scene();
+const camera3 = new THREE.PerspectiveCamera(50,1,.1,50); camera3.position.z=5;
+const group = new THREE.Group(); scene.add(group); group.visible=false;
+const built = {};
+function getShape(i){
+  if(built[i]) return built[i];
+  const s=SHAPES[i], g=s.geo();
+  const geo = s.line ? g : new THREE.EdgesGeometry(g);
+  const mat = new THREE.LineBasicMaterial({color:s.color, transparent:true, opacity:.95, blending:THREE.AdditiveBlending});
+  const m = new THREE.Group();
+  const l = new THREE.LineSegments(geo,mat); m.add(l);
+  const l2 = new THREE.LineSegments(geo,mat.clone()); l2.material.opacity=.35; l2.scale.setScalar(1.025); m.add(l2);
+  const l3 = new THREE.LineSegments(geo,mat.clone()); l3.material.opacity=.2; l3.scale.setScalar(1.06); m.add(l3);
+  group.add(m); built[i]=m; return m;
+}
+function resize(){
+  const w=innerWidth,h=innerHeight;
+  renderer.setSize(w,h,false); camera3.aspect=w/h; camera3.updateProjectionMatrix();
+  const sk=document.getElementById('skel'); sk.width=w; sk.height=h;
+}
+addEventListener('resize',resize);
+
+// Hand logic
+const d3=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y,(a.z||0)-(b.z||0));
+function countFingers(lm){
+  let n=0;
+  [[8,6],[12,10],[16,14],[20,18]].forEach(([t,p])=>{ if(d3(lm[t],lm[0]) > d3(lm[p],lm[0])*1.12) n++; });
+  if(d3(lm[4],lm[17]) > d3(lm[3],lm[17])*1.05 && d3(lm[4],lm[5])>d3(lm[3],lm[5])*0.95) n++;
+  return n;
+}
+const target = {x:0,y:0,s:1,rx:0,ry:0,rz:0};
+const cur = {x:0,y:0,s:1,rx:0,ry:0,rz:0};
+let shapeIdx = 4, lastSeen = 0;
+let spin = 0;
+
+function onResults(res){
+  const sk=document.getElementById('skel'), ctx=sk.getContext('2d');
+  ctx.clearRect(0,0,sk.width,sk.height);
+  const hands = (res.multiHandLandmarks||[]).map((lm,i)=>({lm, label:(res.multiHandedness[i]||{}).label}));
+  if(!hands.length) return;
+  lastSeen = performance.now();
+  // draw
+  ctx.strokeStyle='#ffffff55'; ctx.fillStyle='#ffffffaa'; ctx.lineWidth=1.5;
+  const W=sk.width,H=sk.height, vw=cam.videoWidth||W, vh=cam.videoHeight||H;
+  const k=Math.max(W/vw,H/vh), ox=(W-vw*k)/2, oy=(H-vh*k)/2;
+  const P = p=>({x:ox+(1-p.x)*vw*k, y:oy+p.y*vh*k});
+  const C=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+  hands.forEach(h=>{
+    C.forEach(([a,b])=>{const A=P(h.lm[a]),B=P(h.lm[b]);ctx.beginPath();ctx.moveTo(A.x,A.y);ctx.lineTo(B.x,B.y);ctx.stroke();});
+    h.lm.forEach(p=>{const q=P(p);ctx.beginPath();ctx.arc(q.x,q.y,2.5,0,7);ctx.fill();});
+  });
+  // roles: "Right" = counter, "Left" = controller (labels assume mirrored selfie)
+  let counter = hands.find(h=>h.label==='Right'), ctrl = hands.find(h=>h.label==='Left');
+  if(hands.length===1){ counter = ctrl = hands[0]; }
+  else { counter = counter||hands[0]; ctrl = ctrl||hands[1]; if(counter===ctrl) ctrl=hands[1]; }
+  const n = countFingers(counter.lm);
+  if(n>=1 && n<=5) shapeIdx = n;
+  // controller pose
+  const lm=ctrl.lm, c=P(lm[9]);
+  const halfH=Math.tan(25*Math.PI/180)*5, halfW=halfH*camera3.aspect;
+  target.x=(c.x/W-0.5)*2*halfW; target.y=-(c.y/H-0.5)*2*halfH;
+  const size=d3(lm[0],lm[9]);               // bigger when closer
+  target.s=Math.min(3.2,Math.max(.35,size*7));
+  const dx=(1-lm[9].x)-(1-lm[0].x), dy=lm[9].y-lm[0].y;
+  target.rz=Math.atan2(-dy,dx)-Math.PI/2;
+  // palm normal -> tilt
+  const a={x:lm[5].x-lm[0].x,y:lm[5].y-lm[0].y,z:lm[5].z-lm[0].z}, b={x:lm[17].x-lm[0].x,y:lm[17].y-lm[0].y,z:lm[17].z-lm[0].z};
+  const nx=a.y*b.z-a.z*b.y, ny=a.z*b.x-a.x*b.z, nz=a.x*b.y-a.y*b.x, m=Math.hypot(nx,ny,nz)||1;
+  target.ry=Math.max(-1.3,Math.min(1.3,(nx/m)*2.2));
+  target.rx=Math.max(-1.3,Math.min(1.3,(ny/m)*2.2));
+}
+
+// Render loop
+function frame(t){
+  requestAnimationFrame(frame);
+  const visible = performance.now()-lastSeen < 700;
+  group.visible = visible;
+  const L=.22;
+  for(const k in cur) cur[k]+= (target[k]-cur[k])*L;
+  spin += .012;
+  group.position.set(cur.x,cur.y,0);
+  group.scale.setScalar(cur.s);
+  group.rotation.set(cur.rx+spin*.6, cur.ry+spin, cur.rz);
+  Object.keys(built).forEach(k=>built[k].visible=(+k===shapeIdx));
+  getShape(shapeIdx).visible=true;
+  for(let i=1;i<SHAPES.length;i++) document.getElementById('chip'+i).classList.toggle('on', visible && i===shapeIdx);
+  renderer.render(scene,camera3);
+}
+
+// Start
+const cam=document.getElementById('cam'), msg=document.getElementById('msg');
+document.getElementById('go').onclick=async()=>{
+  msg.textContent='';
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.isSecureContext){
+    msg.textContent='Bu sahifada kamera ishlamaydi: u xavfsiz manzildan ochilmagan. Faylni kompyuterda Chrome bilan oching yoki http://localhost orqali ishga tushiring (python -m http.server). Chat ichidagi ko\'rinishda ishlamaydi.';
+    return;
+  }
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:1280},height:{ideal:720}},audio:false});
+    cam.srcObject=stream; await cam.play();
+  }catch(e){
+    const n=e&&e.name;
+    msg.textContent = n==='NotAllowedError' ? 'Kameraga ruxsat berilmadi. Manzil satridagi kamera belgisini bosib, ruxsat bering va sahifani yangilang.'
+      : n==='NotFoundError' ? 'Kamera topilmadi.'
+      : n==='NotReadableError' ? 'Kamerani boshqa dastur band qilgan. Uni yopib, qayta urining.'
+      : 'Kamerani ochib bo\'lmadi: '+(n||e);
+    return;
+  }
+  document.getElementById('start').hidden=true;
+  document.getElementById('stage').hidden=false;
+  resize();
+  const hands=new Hands({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/'+f});
+  hands.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.6,minTrackingConfidence:.5});
+  hands.onResults(onResults);
+  let busy=false;
+  const loop=async()=>{
+    if(!busy && cam.readyState>=2){ busy=true; try{await hands.send({image:cam});}catch(e){} busy=false; }
+    requestAnimationFrame(loop);
+  };
+  loop(); requestAnimationFrame(frame);
+};
+</script>
+</body>
+</html>
